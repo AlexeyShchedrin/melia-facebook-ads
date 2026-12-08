@@ -54,7 +54,7 @@ async def _names_for(
     if ad_id:
         try:
             if ad_id not in _ad_names_cache:
-                _ad_names_cache[ad_id] = await resolve_ad_names(ad_id)
+                _ad_names_cache[ad_id] = await resolve_ad_names(ad_id, page_id)
             out.update(_ad_names_cache[ad_id])
         except Exception:  # noqa: BLE001
             logger.warning("could not resolve ad names for %s", ad_id)
@@ -100,7 +100,7 @@ async def build_crm_payload(
     fields = field_data_to_map(raw.get("field_data", []))
     payload: dict[str, Any] = {
         "contract_version": 2,
-        "connection_key": connection_key(settings.meta_app_id, page_id),
+        "connection_key": connection_key(settings.app_id_for_page(page_id), page_id),
         "page_id": page_id,
         "leadgen_id": leadgen_id,
         "form_id": form_id,
@@ -184,8 +184,10 @@ class InboundResolver:
             ),
             {
                 "lid": item.leadgen_id, "fid": item.form_id, "pid": item.page_id,
-                "connection": (connection_key(self._settings.meta_app_id, item.page_id or self._settings.meta_page_id)
-                               if self._settings.meta_app_id and (item.page_id or self._settings.meta_page_id) else None),
+                "connection": (connection_key(self._settings.app_id_for_page(item.page_id or self._settings.meta_page_id),
+                                              item.page_id or self._settings.meta_page_id)
+                               if self._settings.app_id_for_page(item.page_id or self._settings.meta_page_id)
+                               and (item.page_id or self._settings.meta_page_id) else None),
                 "kind": result.kind if result else None,
                 "clid": result.crm_lead_id if result else None,
                 "inquiry": result.agency_inquiry_id if result else None,

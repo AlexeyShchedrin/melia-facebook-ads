@@ -9,6 +9,7 @@ import pytest
 
 import meta_ads.channels.meta.client as graph_client
 import meta_ads.ingest.resolver as resolver
+from meta_ads.config import Settings
 from meta_ads.ingest.contract import parse_crm_result
 
 INQUIRY = "11111111-1111-4111-8111-111111111111"
@@ -55,7 +56,7 @@ async def test_payload_uses_trusted_page_and_app_for_the_same_poll_and_callback_
 
     monkeypatch.setattr(resolver, "_names_for", names)
     monkeypatch.setattr(resolver, "_form_questions", Questions())
-    monkeypatch.setattr(resolver, "get_settings", lambda: SimpleNamespace(meta_app_id="123", meta_page_id="456"))
+    monkeypatch.setattr(resolver, "get_settings", lambda: Settings(_env_file=None, meta_app_id="123", meta_page_id="456"))
     raw = {"id": "999", "form_id": "777", "page_id": "untrusted", "field_data": []}
     callback = await resolver.build_crm_payload("999", raw, "777", "456")
     poll = await resolver.build_crm_payload("999", raw, "777", "456")
@@ -74,7 +75,7 @@ async def test_payload_uses_trusted_page_and_app_for_the_same_poll_and_callback_
     (httpx.ReadTimeout, "delivery_timeout"),
 ])
 async def test_unavailable_graph_is_retryable_without_logging_provider_details(monkeypatch, caplog, exception, category):
-    settings = SimpleNamespace(meta_app_id="123", meta_page_id="456", graph_base="https://graph.facebook.com/v25.0")
+    settings = Settings(_env_file=None, meta_app_id="123", meta_page_id="456", meta_api_version="v25.0")
     monkeypatch.setattr(resolver, "get_settings", lambda: settings)
     monkeypatch.setattr(graph_client, "get_settings", lambda: settings)
 

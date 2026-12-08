@@ -10,16 +10,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from meta_ads.channels.meta.client import PAGE, SYSTEM_USER, GraphClient
+from meta_ads.channels.meta.client import PAGE, SYSTEM_USER, GraphClient, system_user_asset_for_page
 
 logger = logging.getLogger(__name__)
 
 _RESOLVE_FIELDS = "field_data,created_time,id,ad_id,adset_id,campaign_id,form_id,platform,is_organic"
 
 
-async def resolve_ad_names(ad_id: str) -> dict[str, str]:
-    """One call → ad/adset/campaign names for a lead's attribution display."""
-    async with await GraphClient.for_provider(SYSTEM_USER) as g:
+async def resolve_ad_names(ad_id: str, page_id: str | None = None) -> dict[str, str]:
+    """One call → ad/adset/campaign names for a lead's attribution display.
+
+    `page_id` picks the System User of the app that owns the lead's Page — an
+    ad of another organization's account is not readable with the primary one."""
+    async with await GraphClient.for_provider(SYSTEM_USER, system_user_asset_for_page(page_id)) as g:
         d = await g.get(ad_id, params={"fields": "name,adset{name},campaign{name}"})
     return {
         "ad_name": d.get("name") or "",

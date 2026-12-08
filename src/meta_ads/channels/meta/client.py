@@ -23,6 +23,27 @@ logger = logging.getLogger(__name__)
 SYSTEM_USER = "meta_system_user"
 PAGE = "meta_page"
 DATASET = "meta_dataset"
+# get_token(SYSTEM_USER, "app:<app_id>") = the System User of another org's app.
+APP_ASSET_PREFIX = "app:"
+
+
+def app_system_user_token(app_id: str) -> str:
+    """The System User token of an app listed in META_PAGE_APPS, read from its
+    root-only file. Missing or empty fails: there is no fallback token."""
+    path = get_settings().app_token_file(app_id)
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"no System User token file for app {app_id}") from exc
+    if not token:
+        raise RuntimeError(f"empty System User token file for app {app_id}")
+    return token
+
+
+def system_user_asset_for_page(page_id: str | None) -> str | None:
+    """SYSTEM_USER asset for reads about a Page's ads: its own app's, else the primary."""
+    app = get_settings().page_apps.get(page_id or "")
+    return f"{APP_ASSET_PREFIX}{app}" if app else None
 
 
 class GraphError(RuntimeError):
@@ -54,6 +75,16 @@ async def get_token(provider: str, asset_id: str | None = None) -> str:
     """
     if not asset_id:
         asset_id = default_asset_id(provider)
+
+    # Another organization's own app (META_PAGE_APPS): its Page and its System
+    # User are served ONLY from that app's token file — never from the DB rows or
+    # the .env tokens of the primary app, and never minted by the primary System
+    # User, even if that one could see the Page.
+    s = get_settings()
+    if provider == PAGE and asset_id in s.page_apps:
+        return await _mint_page_token(asset_id, system_user_token=app_system_user_token(s.page_apps[asset_id]))
+    if provider == SYSTEM_USER and asset_id.startswith(APP_ASSET_PREFIX):
+        return app_system_user_token(asset_id[len(APP_ASSET_PREFIX):])
 
     row = None
     try:
@@ -95,7 +126,7 @@ async def get_token(provider: str, asset_id: str | None = None) -> str:
     )
 
 
-async def _mint_page_token(page_id: str) -> str:
+async def _mint_page_token(page_id: str, system_user_token: str | None = None) -> str:
     """GET /{page_id}?fields=access_token with the System User token → Page token.
 
     TODO(phase-b): cache this for the high-volume lead-resolve worker instead of
@@ -103,7 +134,7 @@ async def _mint_page_token(page_id: str) -> str:
     """
     if not page_id:
         raise RuntimeError("META_PAGE_ID not set — cannot mint a Page token.")
-    su = await get_token(SYSTEM_USER)
+    su = system_user_token or await get_token(SYSTEM_USER)
     base = get_settings().graph_base.rstrip("/") + "/"
     async with httpx.AsyncClient(base_url=base, timeout=30.0) as h:
         body = (await h.get(page_id, params={"fields": "access_token", "access_token": su})).json()

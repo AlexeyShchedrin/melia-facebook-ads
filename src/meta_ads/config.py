@@ -37,6 +37,16 @@ class Settings(BaseSettings):
     # Page's forms.
     meta_extra_page_ids: str = Field(default="")
     meta_dataset_id: str = Field(default="")  # Conversions API dataset
+    # Pages of ANOTHER organization that advertises under its OWN Meta app — e.g.
+    # the Christie's agency Page under its app "Kvadra CRM - Christie's". Pairs
+    # "page_id=app_id", comma/semicolon-separated. Such a Page is never read with
+    # the primary System User: its Page token is minted from that app's System
+    # User token, kept as a root-only file
+    # <META_APP_TOKEN_DIR>/system-user-<app_id>.token (written by the owner), and
+    # its leads carry that app id in the CRM connection_key. The reconciler
+    # sweeps these Pages too. Empty = behaviour byte-identical to before.
+    meta_page_apps: str = Field(default="")
+    meta_app_token_dir: str = Field(default="/opt/facebook-ads/secrets")
 
     # Bootstrap tokens (primary copies live encrypted in meta.oauth_tokens).
     meta_system_user_token: SecretStr = Field(default=SecretStr(""))
@@ -112,13 +122,40 @@ class Settings(BaseSettings):
         return [Path(p.strip()) for p in self.creative_source_dirs.split(";") if p.strip()]
 
     @property
+    def page_apps(self) -> dict[str, str]:
+        """META_PAGE_APPS as {page_id: app_id}. A malformed pair fails loudly:
+        silently dropping it would read that Page with the primary token."""
+        out: dict[str, str] = {}
+        for pair in re.split(r"[;,]", self.meta_page_apps):
+            pair = pair.strip()
+            if not pair:
+                continue
+            m = re.fullmatch(r"(\d{1,32})\s*=\s*(\d{1,32})", pair)
+            if not m:
+                raise ValueError(f"META_PAGE_APPS: malformed pair {pair!r} (want page_id=app_id)")
+            if m.group(1) == self.meta_page_id:
+                raise ValueError("META_PAGE_APPS cannot reassign the primary Page")
+            out[m.group(1)] = m.group(2)
+        return out
+
+    def app_id_for_page(self, page_id: str | None) -> str:
+        """The Meta app a Page's leads belong to: its own app, else the primary."""
+        return self.page_apps.get(page_id or "", self.meta_app_id)
+
+    def app_token_file(self, app_id: str) -> Path:
+        if not re.fullmatch(r"\d{1,32}", app_id or ""):
+            raise ValueError("app id must be numeric")
+        return Path(self.meta_app_token_dir) / f"system-user-{app_id}.token"
+
+    @property
     def page_ids(self) -> list[str]:
-        """Every Page the service works with: the primary + META_EXTRA_PAGE_IDS.
+        """Every Page the service works with: the primary + META_EXTRA_PAGE_IDS
+        + the Pages of other apps (META_PAGE_APPS).
 
         Ordered (primary first), deduplicated. With no extras this is exactly
         [meta_page_id], so single-page installs behave as before."""
         out: list[str] = []
-        for pid in [self.meta_page_id, *re.split(r"[;,]", self.meta_extra_page_ids)]:
+        for pid in [self.meta_page_id, *re.split(r"[;,]", self.meta_extra_page_ids), *self.page_apps]:
             pid = pid.strip()
             if pid and pid not in out:
                 out.append(pid)

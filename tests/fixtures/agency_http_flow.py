@@ -76,10 +76,12 @@ async def run_flow():
     if data.get("mode", "callback") == "callback":
         body = json.dumps({"object": "page", "entry": [{"id": page_id, "changes": [
             {"field": "leadgen", "value": {"leadgen_id": lead_id, "form_id": form_id, "page_id": page_id}}]}]}, separators=(",", ":")).encode()
-        endpoint = settings.crm_ingest_url.replace("/lead-ingest", "/lead-webhook")
+        # An agency's own app signs its Page webhook with its own secret and posts it to its own relay.
+        endpoint = settings.crm_ingest_url.replace("/lead-ingest", data.get("webhookPath", "/lead-webhook"))
+        secret = data.get("webhookSecret") or os.environ["META_APP_SECRET"]
         async with httpx.AsyncClient() as client:
             response = await client.post(endpoint, content=body, headers={"content-type": "application/json",
-                "x-hub-signature-256": "sha256=" + hmac_sign(body, os.environ["META_APP_SECRET"])})
+                "x-hub-signature-256": "sha256=" + hmac_sign(body, secret)})
             response.raise_for_status()
         outcome = await resolver.InboundResolver().run()
     else:
@@ -88,7 +90,7 @@ async def run_flow():
 
     async with async_session_maker() as session:
         row = (await session.execute(text("SELECT result_kind, crm_lead_id, agency_inquiry_id::text, agency_lead_id::text, match_status, error, attempts FROM meta.processed_inbound WHERE leadgen_id = :id"), {"id": lead_id})).mappings().one()
-    return {"outcome": vars(outcome), "receipt": dict(row)}
+    return {"outcome": vars(outcome), "receipt": dict(row), "connectionKey": resolver.connection_key(settings.app_id_for_page(page_id), page_id)}
 
 
 if sys.argv[1] == "initialize":
