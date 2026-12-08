@@ -77,7 +77,8 @@ async def run_flow():
         body = json.dumps({"object": "page", "entry": [{"id": page_id, "changes": [
             {"field": "leadgen", "value": {"leadgen_id": lead_id, "form_id": form_id, "page_id": page_id}}]}]}, separators=(",", ":")).encode()
         # An agency's own app signs its Page webhook with its own secret and posts it to its own relay.
-        endpoint = settings.crm_ingest_url.replace("/lead-ingest", data.get("webhookPath", "/lead-webhook"))
+        origin = settings.crm_ingest_url.split("/api/", 1)[0]
+        endpoint = origin + data.get("webhookPath", "/api/ads/meta/lead-webhook")
         secret = data.get("webhookSecret") or os.environ["META_APP_SECRET"]
         async with httpx.AsyncClient() as client:
             response = await client.post(endpoint, content=body, headers={"content-type": "application/json",
@@ -89,8 +90,8 @@ async def run_flow():
     from meta_ads.db import async_session_maker
 
     async with async_session_maker() as session:
-        row = (await session.execute(text("SELECT result_kind, crm_lead_id, agency_inquiry_id::text, agency_lead_id::text, match_status, error, attempts FROM meta.processed_inbound WHERE leadgen_id = :id"), {"id": lead_id})).mappings().one()
-    return {"outcome": vars(outcome), "receipt": dict(row), "connectionKey": resolver.connection_key(settings.app_id_for_page(page_id), page_id)}
+        row = (await session.execute(text("SELECT result_kind, crm_lead_id, agency_inquiry_id::text, agency_lead_id::text, match_status, error, attempts, connection_key FROM meta.processed_inbound WHERE leadgen_id = :id"), {"id": lead_id})).mappings().one()
+    return {"outcome": vars(outcome), "receipt": dict(row)}
 
 
 if sys.argv[1] == "initialize":

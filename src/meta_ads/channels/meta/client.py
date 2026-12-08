@@ -27,6 +27,11 @@ DATASET = "meta_dataset"
 APP_ASSET_PREFIX = "app:"
 
 
+class AppTokenUnavailable(RuntimeError):
+    """No token may serve this Page: its own app's token file is missing or empty,
+    or the Page belongs to no configured app. Never answered with the primary token."""
+
+
 def app_system_user_token(app_id: str) -> str:
     """The System User token of an app listed in META_PAGE_APPS, read from its
     root-only file. Missing or empty fails: there is no fallback token."""
@@ -34,9 +39,9 @@ def app_system_user_token(app_id: str) -> str:
     try:
         token = path.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        raise RuntimeError(f"no System User token file for app {app_id}") from exc
+        raise AppTokenUnavailable(f"no System User token file for app {app_id}") from exc
     if not token:
-        raise RuntimeError(f"empty System User token file for app {app_id}")
+        raise AppTokenUnavailable(f"empty System User token file for app {app_id}")
     return token
 
 
@@ -117,8 +122,13 @@ async def get_token(provider: str, asset_id: str | None = None) -> str:
         if s.meta_page_token.get_secret_value() and asset_id == s.meta_page_id:
             return s.meta_page_token.get_secret_value()
         # Mint a Page token from the System User (which has a role on the Page) —
-        # no need to store a separate Page token.
-        return await _mint_page_token(asset_id or s.meta_page_id)
+        # no need to store a separate Page token. Only for the primary app's own
+        # Pages: a Page missing from the configuration (e.g. another organization's
+        # Page whose META_PAGE_APPS entry was lost) must fail, not be read as ours.
+        page = asset_id or s.meta_page_id
+        if page not in s.primary_page_ids:
+            raise AppTokenUnavailable(f"Page {page} is not a Page of the primary app")
+        return await _mint_page_token(page)
     if provider == DATASET and s.meta_system_user_token.get_secret_value():
         return s.meta_system_user_token.get_secret_value()  # dataset events via System User
     raise RuntimeError(

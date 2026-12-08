@@ -86,10 +86,10 @@ def test_missing_token_file_is_an_error_not_the_primary_token(tmp_path: Path, us
         raise AssertionError("must not mint with the primary System User")
 
     monkeypatch.setattr(client_mod, "_mint_page_token", never)
-    with pytest.raises(RuntimeError, match="no System User token file"):
+    with pytest.raises(client_mod.AppTokenUnavailable, match="no System User token file"):
         asyncio.run(client_mod.get_token(client_mod.PAGE, AGENCY_PAGE))
     (tmp_path / f"system-user-{AGENCY_APP}.token").write_text("  \n", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="empty System User token file"):
+    with pytest.raises(client_mod.AppTokenUnavailable, match="empty System User token file"):
         asyncio.run(client_mod.get_token(client_mod.SYSTEM_USER, f"app:{AGENCY_APP}"))
 
 
@@ -123,3 +123,41 @@ def test_payload_connection_key_follows_the_page_app(tmp_path: Path, use_setting
     assert agency["connection_key"] == f"meta:{AGENCY_APP}:{AGENCY_PAGE}"
     assert primary["connection_key"] == f"meta:{PRIMARY_APP}:{PRIMARY_PAGE}"
     assert names_pages == [AGENCY_PAGE, PRIMARY_PAGE]
+
+
+def test_settings_refuse_a_bad_mapping_when_they_load(tmp_path: Path) -> None:
+    # At worker start — never later inside the lead loop, where it would stall every Page.
+    with pytest.raises(ValueError):
+        _settings(tmp_path, "not-a-pair")
+
+
+def test_unknown_page_is_never_minted_from_the_primary_system_user(tmp_path: Path, use_settings, monkeypatch) -> None:
+    # The agency Page with its META_PAGE_APPS entry lost must fail, not be read as a primary Page.
+    use_settings(_settings(tmp_path, ""))
+
+    async def never(*_: Any, **__: Any) -> str:  # pragma: no cover - must not be reached
+        raise AssertionError("must not mint with the primary System User")
+
+    monkeypatch.setattr(client_mod, "_mint_page_token", never)
+    with pytest.raises(client_mod.AppTokenUnavailable, match="not a Page of the primary app"):
+        asyncio.run(client_mod.get_token(client_mod.PAGE, AGENCY_PAGE))
+
+
+def test_unavailable_app_token_is_recorded_as_its_own_category(tmp_path: Path, use_settings, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import meta_ads.ingest.resolver as resolver_mod
+
+    use_settings(_settings(tmp_path))
+
+    async def no_token(*_: Any, **__: Any) -> dict[str, Any]:
+        raise client_mod.AppTokenUnavailable("no System User token file for app 1")
+
+    monkeypatch.setattr(resolver_mod, "resolve_lead", no_token)
+    worker = resolver_mod.InboundResolver()
+    record = AsyncMock()
+    monkeypatch.setattr(worker, "_record", record)
+    session = SimpleNamespace(scalar=AsyncMock(return_value=False))
+    assert asyncio.run(worker.ingest_and_record(session, leadgen_id="9", form_id="7", page_id=AGENCY_PAGE)) is False
+    assert record.await_args.kwargs == {"result": None, "error": "provider_token_unavailable"}

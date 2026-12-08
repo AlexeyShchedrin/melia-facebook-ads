@@ -20,7 +20,7 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from meta_ads.channels.meta.client import GraphError
+from meta_ads.channels.meta.client import AppTokenUnavailable, GraphError
 from meta_ads.channels.meta.leads import (
     field_data_to_map,
     resolve_ad_names,
@@ -256,6 +256,8 @@ class InboundResolver:
                 error = "delivery_timeout"
             elif isinstance(exc, httpx.RequestError):
                 error = "delivery_unavailable"
+            elif isinstance(exc, AppTokenUnavailable):
+                error = "provider_token_unavailable"
             elif isinstance(exc, ValueError):
                 error = "invalid_delivery_contract"
             else:

@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project root = parent of src/. Resolving `.env` absolutely (not relative to
@@ -120,6 +120,24 @@ class Settings(BaseSettings):
     @property
     def creative_dirs(self) -> list[Path]:
         return [Path(p.strip()) for p in self.creative_source_dirs.split(";") if p.strip()]
+
+    @model_validator(mode="after")
+    def _page_apps_are_valid(self) -> "Settings":
+        # Fail when settings load (worker start), never later inside the lead loop,
+        # where a bad value would stall every Page's queue, the primary one included.
+        _ = self.page_apps
+        return self
+
+    @property
+    def primary_page_ids(self) -> list[str]:
+        """Pages of the primary app (primary + META_EXTRA_PAGE_IDS): the only Pages
+        whose token may be minted from the primary System User."""
+        out: list[str] = []
+        for pid in [self.meta_page_id, *re.split(r"[;,]", self.meta_extra_page_ids)]:
+            pid = pid.strip()
+            if pid and pid not in out and pid not in self.page_apps:
+                out.append(pid)
+        return out
 
     @property
     def page_apps(self) -> dict[str, str]:
