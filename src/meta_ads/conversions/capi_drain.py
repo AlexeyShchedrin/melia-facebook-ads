@@ -33,7 +33,11 @@ from meta_ads.conversions.hashing import (
     hash_phone,
     split_full_name,
 )
-from meta_ads.conversions.taxonomy import OUTBOX_KIND_SKIP, OUTBOX_KIND_TO_EVENT
+from meta_ads.conversions.taxonomy import (
+    AGENCY_KIND_TO_EVENT,
+    OUTBOX_KIND_SKIP,
+    OUTBOX_KIND_TO_EVENT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,51 @@ def _parse_dt(value: Any, fallback: datetime) -> datetime:
     if isinstance(value, datetime):
         return value
     return fallback
+
+
+@dataclass
+class _AgencyRow:
+    id: int
+    kind: str
+    organization_id: int | None
+    payload: dict[str, Any]
+    created_at: datetime
+
+
+def agency_event(row: _AgencyRow, settings: Any) -> tuple[str, ConversionEvent] | str:
+    """(dataset_id, event) for an agency CRM outcome, or the reason it is not sent.
+
+    The agency's events go only to its own dataset (META_AGENCY_DATASETS) and only for a lead of a Page that
+    belongs to that dataset's app (META_PAGE_APPS): a misrouted row is skipped, never sent with another token.
+    The CRM row carries no contact details; the Meta lead id is the only key."""
+    event_name = AGENCY_KIND_TO_EVENT.get(row.kind)
+    if event_name is None:
+        return f"unknown kind {row.kind}"
+    target = settings.agency_datasets.get(row.organization_id) if row.organization_id is not None else None
+    if target is None:
+        return "no agency dataset"
+    dataset_id, app_id = target
+    meta_lead_id = str(row.payload.get("meta_lead_id") or "")
+    if not meta_lead_id.isdigit():
+        return "not a meta lead (no lead_id)"
+    if settings.page_apps.get(str(row.payload.get("meta_page_id") or "")) != app_id:
+        return "page not of the dataset's app"
+    props: dict[str, str] = {}
+    loss_reason = row.payload.get("loss_reason")
+    loss_reasons = row.payload.get("loss_reasons")
+    if loss_reason:
+        props["loss_reason"] = str(loss_reason)
+    if isinstance(loss_reasons, list) and len(loss_reasons) > 1:
+        props["loss_reasons"] = ",".join(str(r) for r in loss_reasons)
+    if row.payload.get("contact_outcome") == "other_property":
+        props["wants_other_property"] = "true"
+    return dataset_id, ConversionEvent(
+        action_name=event_name,
+        event_time=_parse_dt(row.payload.get("changed_at"), row.created_at),
+        meta_lead_id=meta_lead_id,
+        order_id=f"crm-outbox-{row.id}",
+        properties=props or None,
+    )
 
 
 class CapiDrain:
@@ -143,6 +192,52 @@ class CapiDrain:
                 "err": error,
             },
         )
+
+    async def _drain_agency(self, session: AsyncSession, *, limit: int, dry_run: bool, outcome: DrainOutcome) -> None:
+        """Agency CRM outcomes (ads_contract.v_agency_outbox) to each organization's own dataset. Rows of an
+        organization without a configured dataset stay unprocessed, so configuring it later sends them."""
+        if not self._settings.agency_datasets:
+            return
+        rows = await session.execute(
+            text(
+                "SELECT o.id, o.kind, o.organization_id, o.payload, o.created_at "
+                "FROM ads_contract.v_agency_outbox o "
+                "LEFT JOIN meta.processed_outbox p ON p.crm_outbox_id = o.id "
+                "WHERE p.crm_outbox_id IS NULL "
+                "ORDER BY o.created_at ASC LIMIT :lim"
+            ),
+            {"lim": limit},
+        )
+        batches: dict[str, list[tuple[_Row, ConversionEvent]]] = {}
+        for r in rows:
+            outcome.fetched += 1
+            row = _AgencyRow(id=r.id, kind=r.kind, organization_id=r.organization_id, payload=r.payload or {}, created_at=r.created_at)
+            built = agency_event(row, self._settings)
+            record_row = _Row(id=row.id, kind=row.kind, lead_id=None, payload=row.payload, created_at=row.created_at)
+            if built == "no agency dataset":
+                outcome.deferred += 1
+                continue
+            if isinstance(built, str):
+                await self._record(session, record_row, meta_lead_id=None, error=f"skipped: {built}")
+                outcome.skipped += 1
+                continue
+            dataset_id, event = built
+            batches.setdefault(dataset_id, []).append((record_row, event))
+        for dataset_id, items in batches.items():
+            if dry_run:
+                await MetaCapiUploader(dataset_id).upload([ev for _, ev in items], dry_run=True)
+                outcome.deferred += len(items)
+                continue
+            try:
+                await MetaCapiUploader(dataset_id).upload([ev for _, ev in items], dry_run=False)
+            except Exception:  # noqa: BLE001
+                # Left unprocessed: a missing grant or token is fixed once and then every event still goes.
+                logger.exception("CAPI upload failed for agency dataset %s; %d event(s) stay queued", dataset_id, len(items))
+                outcome.failed += len(items)
+                continue
+            for row, ev in items:
+                outcome.uploaded += 1
+                await self._record(session, row, meta_lead_id=ev.meta_lead_id, error=None)
 
     async def drain(self, *, limit: int = 100, dry_run: bool | None = None) -> DrainOutcome:
         from meta_ads.db import async_session_maker  # noqa: PLC0415
@@ -251,6 +346,7 @@ class CapiDrain:
                         outcome.failed += 1
                     await self._record(session, row, meta_lead_id=ev.meta_lead_id, error=err)
 
+            await self._drain_agency(session, limit=limit, dry_run=dry_run, outcome=outcome)
             await session.commit()
 
         logger.info(

@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     # its leads carry that app id in the CRM connection_key. The reconciler
     # sweeps these Pages too. Empty = behaviour byte-identical to before.
     meta_page_apps: str = Field(default="")
+    # Agency CRM outcomes for Meta (CRM `ads_contract.v_agency_outbox`, 14.12.2026): which dataset receives an
+    # organization's events and which app's System User sends them. Entries "organization_id=dataset_id:app_id",
+    # comma/semicolon-separated. The app must be one of META_PAGE_APPS (the organization's own app) and the dataset
+    # is never the primary one, so another organization's events never travel with the primary token or dataset.
+    # Empty = no agency events are sent (they stay unprocessed until configured).
+    meta_agency_datasets: str = Field(default="")
     meta_app_token_dir: str = Field(default="/opt/facebook-ads/secrets")
 
     # Bootstrap tokens (primary copies live encrypted in meta.oauth_tokens).
@@ -126,6 +132,7 @@ class Settings(BaseSettings):
         # Fail when settings load (worker start), never later inside the lead loop,
         # where a bad value would stall every Page's queue, the primary one included.
         _ = self.page_apps
+        _ = self.agency_datasets
         return self
 
     @property
@@ -155,6 +162,30 @@ class Settings(BaseSettings):
                 raise ValueError("META_PAGE_APPS cannot reassign the primary Page")
             out[m.group(1)] = m.group(2)
         return out
+
+    @property
+    def agency_datasets(self) -> dict[int, tuple[str, str]]:
+        """META_AGENCY_DATASETS as {organization_id: (dataset_id, app_id)}. Malformed or unsafe entries fail loudly."""
+        out: dict[int, tuple[str, str]] = {}
+        own_apps = set(self.page_apps.values())
+        for entry in re.split(r"[;,]", self.meta_agency_datasets):
+            entry = entry.strip()
+            if not entry:
+                continue
+            m = re.fullmatch(r"(\d{1,10})\s*=\s*(\d{1,32})\s*:\s*(\d{1,32})", entry)
+            if not m:
+                raise ValueError(f"META_AGENCY_DATASETS: malformed entry {entry!r} (want organization_id=dataset_id:app_id)")
+            org, dataset, app = int(m.group(1)), m.group(2), m.group(3)
+            if app not in own_apps or app == self.meta_app_id:
+                raise ValueError(f"META_AGENCY_DATASETS: app {app} is not an app listed in META_PAGE_APPS")
+            if dataset == self.meta_dataset_id:
+                raise ValueError("META_AGENCY_DATASETS cannot use the primary dataset")
+            out[org] = (dataset, app)
+        return out
+
+    def app_id_for_dataset(self, dataset_id: str | None) -> str | None:
+        """The organization's own app that sends events to an agency dataset, or None for any other dataset."""
+        return next((app for dataset, app in self.agency_datasets.values() if dataset == dataset_id), None)
 
     def app_id_for_page(self, page_id: str | None) -> str:
         """The Meta app a Page's leads belong to: its own app, else the primary."""

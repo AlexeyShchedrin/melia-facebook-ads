@@ -90,6 +90,11 @@ async def get_token(provider: str, asset_id: str | None = None) -> str:
         return await _mint_page_token(asset_id, system_user_token=app_system_user_token(s.page_apps[asset_id]))
     if provider == SYSTEM_USER and asset_id.startswith(APP_ASSET_PREFIX):
         return app_system_user_token(asset_id[len(APP_ASSET_PREFIX):])
+    # An agency's dataset (META_AGENCY_DATASETS) receives events only with its own app's System User token.
+    if provider == DATASET:
+        dataset_app = s.app_id_for_dataset(asset_id)
+        if dataset_app:
+            return app_system_user_token(dataset_app)
 
     row = None
     try:
