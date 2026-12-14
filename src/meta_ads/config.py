@@ -180,6 +180,8 @@ class Settings(BaseSettings):
                 raise ValueError(f"META_AGENCY_DATASETS: app {app} is not an app listed in META_PAGE_APPS")
             if dataset == self.meta_dataset_id:
                 raise ValueError("META_AGENCY_DATASETS cannot use the primary dataset")
+            if org in out or any(dataset == used for used, _ in out.values()):
+                raise ValueError(f"META_AGENCY_DATASETS: organization {org} or dataset {dataset} is listed twice")
             out[org] = (dataset, app)
         return out
 

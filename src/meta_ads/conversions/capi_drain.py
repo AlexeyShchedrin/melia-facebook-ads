@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -24,6 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from meta_ads.channels.base import ConversionEvent
+from meta_ads.channels.meta.client import GraphError
 from meta_ads.channels.meta.conversions import MetaCapiUploader
 from meta_ads.config import get_settings
 from meta_ads.conversions.hashing import (
@@ -107,6 +108,9 @@ def agency_event(row: _AgencyRow, settings: Any) -> tuple[str, ConversionEvent] 
         props["loss_reasons"] = ",".join(str(r) for r in loss_reasons)
     if row.payload.get("contact_outcome") == "other_property":
         props["wants_other_property"] = "true"
+    # Meta's Conversions API for CRM reads these to treat the event as a CRM stage of a lead ad lead.
+    props["event_source"] = "crm"
+    props["lead_event_source"] = "Kvadra CRM"
     return dataset_id, ConversionEvent(
         action_name=event_name,
         event_time=_parse_dt(row.payload.get("changed_at"), row.created_at),
@@ -114,6 +118,10 @@ def agency_event(row: _AgencyRow, settings: Any) -> tuple[str, ConversionEvent] 
         order_id=f"crm-outbox-{row.id}",
         properties=props or None,
     )
+
+
+# Meta refuses events older than seven days; a row that waited longer is recorded, never sent.
+AGENCY_MAX_EVENT_AGE_SECONDS = 7 * 24 * 3600 - 3600
 
 
 class CapiDrain:
@@ -203,17 +211,21 @@ class CapiDrain:
                 "SELECT o.id, o.kind, o.organization_id, o.payload, o.created_at "
                 "FROM ads_contract.v_agency_outbox o "
                 "LEFT JOIN meta.processed_outbox p ON p.crm_outbox_id = o.id "
-                "WHERE p.crm_outbox_id IS NULL "
+                "WHERE p.crm_outbox_id IS NULL AND o.organization_id = ANY(:orgs) "
                 "ORDER BY o.created_at ASC LIMIT :lim"
             ),
-            {"lim": limit},
+            {"lim": limit, "orgs": list(self._settings.agency_datasets)},
         )
         batches: dict[str, list[tuple[_Row, ConversionEvent]]] = {}
         for r in rows:
             outcome.fetched += 1
             row = _AgencyRow(id=r.id, kind=r.kind, organization_id=r.organization_id, payload=r.payload or {}, created_at=r.created_at)
-            built = agency_event(row, self._settings)
             record_row = _Row(id=row.id, kind=row.kind, lead_id=None, payload=row.payload, created_at=row.created_at)
+            if (datetime.now(UTC) - row.created_at).total_seconds() > AGENCY_MAX_EVENT_AGE_SECONDS:
+                await self._record(session, record_row, meta_lead_id=None, error="skipped: older than Meta accepts")
+                outcome.skipped += 1
+                continue
+            built = agency_event(row, self._settings)
             if built == "no agency dataset":
                 outcome.deferred += 1
                 continue
@@ -228,10 +240,30 @@ class CapiDrain:
                 await MetaCapiUploader(dataset_id).upload([ev for _, ev in items], dry_run=True)
                 outcome.deferred += len(items)
                 continue
+            uploader = MetaCapiUploader(dataset_id)
             try:
-                await MetaCapiUploader(dataset_id).upload([ev for _, ev in items], dry_run=False)
+                await uploader.upload([ev for _, ev in items], dry_run=False)
+            except GraphError as exc:
+                if exc.status != 400:
+                    logger.exception("CAPI upload failed for agency dataset %s; %d event(s) stay queued", dataset_id, len(items))
+                    outcome.failed += len(items)
+                    continue
+                # Meta rejected the batch: send each event alone, so one bad event cannot hold the others.
+                for row, ev in items:
+                    try:
+                        await uploader.upload([ev], dry_run=False)
+                    except GraphError as single:
+                        if single.status != 400:
+                            outcome.failed += 1
+                            continue
+                        outcome.failed += 1
+                        await self._record(session, row, meta_lead_id=ev.meta_lead_id, error=f"rejected: {single}"[:500])
+                        continue
+                    outcome.uploaded += 1
+                    await self._record(session, row, meta_lead_id=ev.meta_lead_id, error=None)
+                continue
             except Exception:  # noqa: BLE001
-                # Left unprocessed: a missing grant or token is fixed once and then every event still goes.
+                # Left unprocessed: a missing token or a network failure is fixed once, then every event still goes.
                 logger.exception("CAPI upload failed for agency dataset %s; %d event(s) stay queued", dataset_id, len(items))
                 outcome.failed += len(items)
                 continue
@@ -248,6 +280,11 @@ class CapiDrain:
 
         async with async_session_maker() as session:
             await self._load_dataset_map(session)
+            # An agency dataset that is also a Meliá dataset would mix the two organizations' tokens: send nothing.
+            overlap = {d for d, _ in self._settings.agency_datasets.values()} & {d for d, _ in self._dataset_map.values()}
+            if overlap:
+                logger.error("agency datasets %s are also Meliá datasets: CAPI drain stopped until fixed", sorted(overlap))
+                return outcome
             rows = await self._fetch_unprocessed(session, limit)
             outcome.fetched = len(rows)
 
@@ -346,8 +383,17 @@ class CapiDrain:
                         outcome.failed += 1
                     await self._record(session, row, meta_lead_id=ev.meta_lead_id, error=err)
 
-            await self._drain_agency(session, limit=limit, dry_run=dry_run, outcome=outcome)
             await session.commit()
+
+        # The agency part runs in its own session after Meliá's work is committed: a missing view, grant or token on
+        # the agency side can never roll back or stall Meliá's queue.
+        if self._settings.agency_datasets:
+            try:
+                async with async_session_maker() as agency_session:
+                    await self._drain_agency(agency_session, limit=limit, dry_run=dry_run, outcome=outcome)
+                    await agency_session.commit()
+            except Exception:  # noqa: BLE001
+                logger.exception("agency CAPI drain failed; agency events stay queued")
 
         logger.info(
             "capi drain: fetched=%d uploaded=%d skipped=%d deferred=%d failed=%d dry_run=%s",
