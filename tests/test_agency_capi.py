@@ -78,6 +78,8 @@ def test_misrouted_or_unconfigured_rows_are_never_sent(tmp_path: Path) -> None:
     assert agency_event(_row(meta_page_id=PRIMARY_PAGE), s) == "page not of the dataset's app"
     assert agency_event(_row(meta_lead_id="abc"), s) == "not a meta lead (no lead_id)"
     assert agency_event(_row(kind="agency_lifecycle_won"), s) == "unknown kind agency_lifecycle_won"
+    _, received = agency_event(_row(kind="agency_lifecycle_lead"), s)
+    assert received.action_name == "lead_received"
 
 
 class _FakeResult(list):

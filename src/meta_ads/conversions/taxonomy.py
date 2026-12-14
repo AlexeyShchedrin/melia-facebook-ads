@@ -32,6 +32,8 @@ OUTBOX_KIND_TO_EVENT: dict[str, tuple[str, Decimal | None]] = {
 # Agency CRM outcomes (ads_contract.v_agency_outbox, 14.12.2026): the client's own status, sent to the agency's own
 # dataset. No value: the agency has no project price list behind a stage.
 AGENCY_KIND_TO_EVENT: dict[str, str] = {
+    # Meta's CRM integration needs every funnel stage, the raw lead included (Events Manager guide).
+    "agency_lifecycle_lead": "lead_received",
     "agency_lifecycle_qualified": "lead_qualified",
     "agency_lifecycle_lost": "lead_lost",
 }
